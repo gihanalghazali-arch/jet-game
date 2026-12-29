@@ -1,10 +1,6 @@
-import type { ConnectionStatus, GameMode, KillFeedItem } from './netProtocol';
-
 export type JetPhase = 'title' | 'playing' | 'paused' | 'victory' | 'gameover';
 
 export type JetCameraMode = 'chase' | 'cockpit';
-
-export type FpsTarget = 30 | 60 | 120;
 
 export type JetMapId = 'azure_peaks' | 'crimson_canyon' | 'glacier_twilight';
 
@@ -181,19 +177,9 @@ export const JET_MAPS: JetMapConfig[] = [
   },
 ];
 
-export interface LeaderboardEntry {
-  id: string;
-  callsign: string;
-  skinId: JetSkinId;
-  kills: number;
-  deaths: number;
-  alive: boolean;
-  isSelf: boolean;
-}
-
 export interface ProjectedTarget {
-  id: number | string;
-  kind: 'jet' | 'tower' | 'ring' | 'remote';
+  id: number;
+  kind: 'jet' | 'tower' | 'ring';
   sx: number; // 0..1 normalized screen X
   sy: number; // 0..1 normalized screen Y
   dist: number;
@@ -201,35 +187,20 @@ export interface ProjectedTarget {
   locked: boolean;
   locking: boolean;
   hpRatio: number;
-  callsign?: string;
 }
 
 export interface RadarBlip {
   x: number; // -1..1 relative to jet forward (-Z up)
   y: number;
-  kind: 'jet' | 'tower' | 'ring' | 'missile' | 'remote';
+  kind: 'jet' | 'tower' | 'ring' | 'missile';
 }
 
 export interface JetHudSnapshot {
   phase: JetPhase;
-  mode: GameMode;
-  connectionStatus: ConnectionStatus;
-  connectionError: string | null;
-  isBrowserOnline: boolean;
-  callsign: string;
-  roomCode: string;
-  localPlayerId: string | null;
-  onlinePilotCount: number;
-  respawnTimer: number;
-  deaths: number;
-  leaderboard: LeaderboardEntry[];
-  killFeed: KillFeedItem[];
   mapId: JetMapId;
   mapName: string;
   skinId: JetSkinId;
   cameraMode: JetCameraMode;
-  fpsTarget: FpsTarget;
-  isMobileDevice: boolean;
   score: number;
   bestScore: number;
   wave: number;

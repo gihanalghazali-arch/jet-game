@@ -28,17 +28,6 @@ export function JetRadar({ blips, headingDeg }: JetRadarProps) {
         {blips.map((b, i) => {
           const bx = cx + b.x * rad;
           const by = cy + b.y * rad;
-          if (b.kind === 'remote') {
-            return (
-              <polygon
-                key={`rp-${i}`}
-                points={`${bx},${by - 5} ${bx + 4.4},${by} ${bx},${by + 5} ${bx - 4.4},${by}`}
-                fill="#fb7185"
-                stroke="#fff"
-                strokeWidth="1"
-              />
-            );
-          }
           if (b.kind === 'jet') {
             return (
               <polygon

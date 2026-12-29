@@ -4,23 +4,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { JetSoundEngine } from './audio';
-import {
-  buildFighterJet,
-  buildFlakTower,
-  buildSkyRing,
-  updateRemoteJetSkin,
-  type FighterJetRig,
-} from './models';
-import { JetMultiplayerClient } from './multiplayer';
-import {
-  sanitizeCallsign,
-  sanitizeRoomCode,
-  type ConnectionStatus,
-  type GameMode,
-  type KillFeedItem,
-  type PilotNetState,
-  type ServerToClientMessage,
-} from './netProtocol';
+import { buildFighterJet, buildFlakTower, buildSkyRing, type FighterJetRig } from './models';
 import { GpuParticleSystem } from './particles';
 import {
   createAtmosphereMaterial,
@@ -32,7 +16,6 @@ import { createJetTextures, type JetPbrTextures } from './textures';
 import {
   JET_MAPS,
   JET_SKINS,
-  type FpsTarget,
   type JetCameraMode,
   type JetHudSnapshot,
   type JetMapConfig,
@@ -40,7 +23,6 @@ import {
   type JetPhase,
   type JetSkinConfig,
   type JetSkinId,
-  type LeaderboardEntry,
   type ProjectedTarget,
   type RadarBlip,
 } from './types';
@@ -58,10 +40,6 @@ const _proj = new THREE.Vector3();
 
 const STORAGE_BEST = 'strike_horizon_best_score_v1';
 const STORAGE_SKIN = 'strike_horizon_skin_v1';
-const STORAGE_FPS = 'strike_horizon_fps_v1';
-const STORAGE_MODE = 'strike_horizon_mode_v1';
-const STORAGE_CALLSIGN = 'strike_horizon_callsign_v1';
-const STORAGE_ROOM = 'strike_horizon_room_v1';
 
 interface EnemyJetEntity {
   id: number;
@@ -99,41 +77,15 @@ interface SkyRingEntity {
   cooldown: number;
 }
 
-interface RemotePilotEntity {
-  id: string;
-  callsign: string;
-  skinId: JetSkinId;
-  rig: FighterJetRig;
-  pos: THREE.Vector3;
-  targetPos: THREE.Vector3;
-  yaw: number;
-  pitch: number;
-  roll: number;
-  targetYaw: number;
-  targetPitch: number;
-  targetRoll: number;
-  speed: number;
-  boosting: boolean;
-  hull: number;
-  maxHull: number;
-  kills: number;
-  deaths: number;
-  alive: boolean;
-  respawnIn: number;
-  contrailAccum: number;
-}
-
 interface ProjectileEntity {
   mesh: THREE.Mesh;
   pos: THREE.Vector3;
   vel: THREE.Vector3;
   life: number;
   fromPlayer: boolean;
-  visualOnly?: boolean;
-  ownerId?: string;
   isMissile: boolean;
-  targetId: number | string | null;
-  targetKind: 'jet' | 'tower' | 'remote' | null;
+  targetId: number | null;
+  targetKind: 'jet' | 'tower' | null;
   smokeAccum: number;
 }
 
@@ -149,11 +101,6 @@ export class JetGameEngine {
   private onHudUpdate: (snap: JetHudSnapshot) => void;
   private isSoftwareGl: boolean;
   private isMobileDevice: boolean;
-  private fpsTarget: FpsTarget = 120;
-  private dynamicScale = 1.0;
-  private emaFrameMs = 16.6;
-  private scaleCheckAccum = 0;
-  private lastRenderTime = 0;
 
   private renderer: THREE.WebGLRenderer;
   private composer: EffectComposer | null = null;
@@ -206,20 +153,6 @@ export class JetGameEngine {
 
   // Game state
   private phase: JetPhase = 'title';
-  private mode: GameMode = 'offline';
-  private connectionStatus: ConnectionStatus = 'offline';
-  private connectionError: string | null = null;
-  private isBrowserOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
-  private callsign = `ACE-${Math.floor(100 + Math.random() * 899)}`;
-  private roomCode = 'PUBLIC';
-  private localPlayerId: string | null = null;
-  private deaths = 0;
-  private respawnTimer = 0;
-  private remotePilots = new Map<string, RemotePilotEntity>();
-  private killFeed: KillFeedItem[] = [];
-  private netClient: JetMultiplayerClient;
-  private netMoveAccum = 0;
-
   private mapId: JetMapId = 'azure_peaks';
   private activeMap: JetMapConfig = JET_MAPS[0];
   private skinId: JetSkinId = 'valkyrie';
@@ -255,8 +188,8 @@ export class JetGameEngine {
   private flareCooldown = 0;
 
   // Lock-on targeting
-  private lockTargetId: number | string | null = null;
-  private lockTargetKind: 'jet' | 'tower' | 'remote' | null = null;
+  private lockTargetId: number | null = null;
+  private lockTargetKind: 'jet' | 'tower' | null = null;
   private lockProgress = 0;
   private lastLockBeep = 0;
   private incomingMissile = false;
@@ -300,32 +233,14 @@ export class JetGameEngine {
       const hasTouch = (navigator.maxTouchPoints || 0) > 0 && window.innerWidth <= 900;
       return mobileUa || coarse || hasTouch;
     })();
-    this.fpsTarget = this.isMobileDevice ? 60 : 120;
 
     try {
       this.bestScore = Number(localStorage.getItem(STORAGE_BEST) || '0') || 0;
       const savedSkin = localStorage.getItem(STORAGE_SKIN) as JetSkinId | null;
       if (savedSkin && JET_SKINS.some((s) => s.id === savedSkin)) this.skinId = savedSkin;
-      const savedFps = Number(localStorage.getItem(STORAGE_FPS));
-      if (savedFps === 30 || savedFps === 60 || savedFps === 120) this.fpsTarget = savedFps;
-      const savedMode = localStorage.getItem(STORAGE_MODE);
-      if (savedMode === 'online' || savedMode === 'offline') this.mode = savedMode;
-      const savedCallsign = sanitizeCallsign(localStorage.getItem(STORAGE_CALLSIGN));
-      if (savedCallsign) this.callsign = savedCallsign;
-      const savedRoom = localStorage.getItem(STORAGE_ROOM);
-      if (savedRoom) this.roomCode = sanitizeRoomCode(savedRoom);
     } catch {
       // ignore storage errors
     }
-
-    this.netClient = new JetMultiplayerClient({
-      onStatus: (status, err) => {
-        this.connectionStatus = status;
-        this.connectionError = err ?? null;
-        this.emitHud();
-      },
-      onMessage: (msg) => this.handleNetMessage(msg),
-    });
 
     // Strict GPU software renderer detection
     this.isSoftwareGl = (() => {
@@ -432,7 +347,7 @@ export class JetGameEngine {
       this.composer.addPass(this.gradePass);
     }
 
-    this.applyPerformanceProfile(true);
+    this.applyPixelRatioAndQuality();
     this.loadMap(this.mapId, true);
 
     if (!this.isSoftwareGl) {
@@ -440,9 +355,7 @@ export class JetGameEngine {
     }
 
     this.bindEvents();
-    const now = performance.now();
-    this.lastFrameTime = now;
-    this.lastRenderTime = now;
+    this.lastFrameTime = performance.now();
     this.emitHud();
     this.scheduleNextFrame();
   }
@@ -527,12 +440,10 @@ export class JetGameEngine {
       });
     };
     this.enemies.forEach((e) => removeAndDispose(e.rig.group));
-    this.remotePilots.forEach((rp) => removeAndDispose(rp.rig.group));
     this.towers.forEach((t) => removeAndDispose(t.mesh));
     this.rings.forEach((r) => removeAndDispose(r.mesh));
     this.projectiles.forEach((p) => this.fxGroup.remove(p.mesh));
     this.enemies = [];
-    this.remotePilots.clear();
     this.towers = [];
     this.rings = [];
     this.projectiles = [];
@@ -656,9 +567,7 @@ export class JetGameEngine {
       this.rings.push({ id: this.nextEntityId++, mesh, pos: new THREE.Vector3(x, y, z), passed: false, cooldown: 0 });
     }
 
-    if (this.mode === 'offline' || keepTitle) {
-      this.spawnWave(1);
-    }
+    this.spawnWave(1);
     this.resetPlayerFlight();
 
     if (keepTitle) {
@@ -769,58 +678,7 @@ export class JetGameEngine {
     this.playerRig.rightPlumeMat.uniforms.uInnerColor.value.setHex(skin.plasmaInner);
     this.playerRig.rightPlumeMat.uniforms.uOuterColor.value.setHex(skin.plasmaOuter);
     this.playerRig.leftNozzleGlow.color.setHex(skin.plasmaOuter);
-    if (this.mode === 'online' && this.connectionStatus === 'connected') {
-      this.netClient.send({ type: 'setSkin', skinId: id });
-    }
     this.emitHud();
-  }
-
-  public setMode(mode: GameMode): void {
-    this.sound.unlock();
-    this.sound.playUiClick();
-    this.mode = mode;
-    if (mode === 'offline') {
-      this.netClient.disconnect();
-      this.connectionError = null;
-    }
-    try {
-      localStorage.setItem(STORAGE_MODE, mode);
-    } catch {
-      // ignore
-    }
-    this.emitHud();
-  }
-
-  public setCallsign(raw: string): void {
-    this.callsign = sanitizeCallsign(raw);
-    try {
-      localStorage.setItem(STORAGE_CALLSIGN, this.callsign);
-    } catch {
-      // ignore
-    }
-    this.emitHud();
-  }
-
-  public setRoomCode(raw: string): void {
-    this.roomCode = raw.toUpperCase().replace(/[^A-Z0-9\-]+/g, '').slice(0, 14);
-    try {
-      localStorage.setItem(STORAGE_ROOM, this.roomCode || 'PUBLIC');
-    } catch {
-      // ignore
-    }
-    this.emitHud();
-  }
-
-  public switchToOfflineAndPlay(): void {
-    this.mode = 'offline';
-    this.netClient.disconnect();
-    this.connectionError = null;
-    try {
-      localStorage.setItem(STORAGE_MODE, 'offline');
-    } catch {
-      // ignore
-    }
-    this.startGame(this.mapId);
   }
 
   public selectMap(id: JetMapId): void {
@@ -829,36 +687,14 @@ export class JetGameEngine {
     this.loadMap(id, this.phase === 'title');
   }
 
-  public setFpsTarget(target: FpsTarget): void {
-    this.sound.unlock();
-    this.fpsTarget = target;
-    this.sound.playUiClick();
-    try {
-      localStorage.setItem(STORAGE_FPS, String(target));
-    } catch {
-      // ignore
-    }
-    this.applyPerformanceProfile(true);
-    this.emitHud();
-  }
-
-  private getBasePixelRatio(): number {
-    if (this.isSoftwareGl) return 1;
-    const dpr = window.devicePixelRatio || 1;
-    if (this.fpsTarget === 30) return 1;
-    if (this.fpsTarget === 60) return this.isMobileDevice ? Math.min(dpr, 1.35) : Math.min(dpr, 1.75);
-    return this.isMobileDevice ? Math.min(dpr, 1.15) : Math.min(dpr, 1.6);
-  }
-
-  private applyPerformanceProfile(resetScale: boolean): void {
-    if (resetScale) {
-      this.dynamicScale = 1.0;
-      this.emaFrameMs = 1000 / this.fpsTarget;
-      this.scaleCheckAccum = 0;
-    }
-    const pr = Math.max(0.7, this.getBasePixelRatio() * this.dynamicScale);
+  private applyPixelRatioAndQuality(): void {
+    const pr = this.isSoftwareGl
+      ? 1
+      : this.isMobileDevice
+        ? Math.min(window.devicePixelRatio || 1, 1.5)
+        : Math.min(window.devicePixelRatio || 1, 2);
     this.renderer.setPixelRatio(pr);
-    const wantShadows = !this.isSoftwareGl && this.fpsTarget !== 30;
+    const wantShadows = !this.isSoftwareGl;
     this.renderer.shadowMap.enabled = wantShadows;
     this.sunLight.castShadow = wantShadows;
     if (wantShadows) {
@@ -868,7 +704,7 @@ export class JetGameEngine {
       this.composer.setPixelRatio(pr);
     }
     if (this.bloomPass) {
-      this.bloomPass.enabled = !this.isSoftwareGl && this.fpsTarget !== 30;
+      this.bloomPass.enabled = !this.isSoftwareGl;
     }
   }
 
@@ -876,38 +712,15 @@ export class JetGameEngine {
     this.sound.unlock();
     this.score = 0;
     this.kills = 0;
-    this.deaths = 0;
-    this.respawnTimer = 0;
     this.ringsPassed = 0;
     this.hull = this.maxHull;
     this.waveClearDelay = 0;
-    this.killFeed = [];
     this.toast = null;
-    const chosenMap = mapId ?? this.mapId;
-    this.loadMap(chosenMap, false);
+    this.loadMap(mapId ?? this.mapId, false);
     this.phase = 'playing';
     this.playerRig.bodyGroup.visible = this.cameraMode === 'chase';
     this.sound.setEngineState(true, this.throttle, false);
-
-    if (this.mode === 'online') {
-      if (!this.isBrowserOnline) {
-        this.connectionStatus = 'error';
-        this.connectionError = 'No internet connection. Switch to Offline Solo to fly immediately.';
-        this.pushToast('Offline — Switch to Solo', '#f59e0b');
-      } else {
-        this.netClient.connect({
-          callsign: this.callsign || `ACE-${Math.floor(100 + Math.random() * 899)}`,
-          mapId: chosenMap,
-          roomCode: this.roomCode || 'PUBLIC',
-          skinId: this.skinId,
-        });
-        this.pushToast(`Connecting · Room ${sanitizeRoomCode(this.roomCode)}`, '#38bdf8');
-      }
-    } else {
-      this.netClient.disconnect();
-      this.localPlayerId = null;
-      this.pushToast('Offline Solo · Wave 1', '#38bdf8');
-    }
+    this.pushToast('Wave 1 · Weapons Free', '#38bdf8');
     this.emitHud();
   }
 
@@ -936,9 +749,6 @@ export class JetGameEngine {
     this.phase = 'title';
     this.keys.clear();
     this.virtualFire = false;
-    this.respawnTimer = 0;
-    this.localPlayerId = null;
-    this.netClient.disconnect();
     this.sound.setEngineState(false, 0, false);
     try {
       if (document.pointerLockElement === this.renderer.domElement) document.exitPointerLock();
@@ -975,7 +785,7 @@ export class JetGameEngine {
 
   public fireMissile(): void {
     this.sound.unlock();
-    if (this.phase !== 'playing' || this.missiles <= 0 || this.respawnTimer > 0) return;
+    if (this.phase !== 'playing' || this.missiles <= 0) return;
     this.missiles--;
     this.sound.playMissileLaunch();
     this.camShake = Math.max(this.camShake, 0.45);
@@ -988,42 +798,23 @@ export class JetGameEngine {
     mesh.quaternion.copy(this.playerRig.group.quaternion);
     this.fxGroup.add(mesh);
 
-    const lockedTargetId = this.lockProgress >= 0.99 ? this.lockTargetId : null;
-    const lockedTargetKind = this.lockProgress >= 0.99 ? this.lockTargetKind : null;
-    const launchSpeed = this.jetSpeed + 210;
-
     this.projectiles.push({
       mesh,
       pos: mesh.position.clone(),
-      vel: _fwd.clone().multiplyScalar(launchSpeed),
+      vel: _fwd.clone().multiplyScalar(this.jetSpeed + 210),
       life: 6.5,
       fromPlayer: true,
-      visualOnly: this.mode === 'online',
       isMissile: true,
-      targetId: lockedTargetId,
-      targetKind: lockedTargetKind,
+      targetId: this.lockProgress >= 0.99 ? this.lockTargetId : null,
+      targetKind: this.lockProgress >= 0.99 ? this.lockTargetKind : null,
       smokeAccum: 0,
     });
-
-    if (this.mode === 'online' && this.connectionStatus === 'connected') {
-      this.netClient.send({
-        type: 'fireMissile',
-        x: mesh.position.x,
-        y: mesh.position.y,
-        z: mesh.position.z,
-        dx: _fwd.x,
-        dy: _fwd.y,
-        dz: _fwd.z,
-        speed: launchSpeed,
-        targetId: lockedTargetKind === 'remote' && typeof lockedTargetId === 'string' ? lockedTargetId : null,
-      });
-    }
     this.emitHud();
   }
 
   public deployFlares(): void {
     this.sound.unlock();
-    if (this.phase !== 'playing' || this.flaresLeft <= 0 || this.flareCooldown > 0 || this.respawnTimer > 0) return;
+    if (this.phase !== 'playing' || this.flaresLeft <= 0 || this.flareCooldown > 0) return;
     this.flaresLeft--;
     this.flareCooldown = 3.2;
     this.sound.playFlare();
@@ -1031,15 +822,11 @@ export class JetGameEngine {
 
     // Break lock on incoming enemy missiles!
     for (const p of this.projectiles) {
-      if (!p.fromPlayer && p.isMissile && (p.targetId === -1 || p.targetId === this.localPlayerId)) {
+      if (!p.fromPlayer && p.isMissile) {
         p.targetId = null;
         p.vel.x += (Math.random() - 0.5) * 90;
         p.vel.y += (Math.random() - 0.5) * 50;
       }
-    }
-
-    if (this.mode === 'online' && this.connectionStatus === 'connected') {
-      this.netClient.send({ type: 'flare', x: this.jetPos.x, y: this.jetPos.y, z: this.jetPos.z });
     }
 
     for (let i = 0; i < 6; i++) {
@@ -1073,10 +860,6 @@ export class JetGameEngine {
   // ---- Input Binding ----
 
   private onKeyDown = (e: KeyboardEvent): void => {
-    const target = e.target as HTMLElement | null;
-    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
-      return;
-    }
     const code = e.code;
     if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(code)) e.preventDefault();
     this.sound.unlock();
@@ -1192,7 +975,7 @@ export class JetGameEngine {
     if (this.bloomPass) {
       this.bloomPass.resolution.set(Math.max(1, w / 2), Math.max(1, h / 2));
     }
-    this.applyPerformanceProfile(false);
+    this.applyPixelRatioAndQuality();
   };
 
   private onContextLost = (e: Event): void => {
@@ -1206,19 +989,6 @@ export class JetGameEngine {
     this.emitHud();
   };
 
-  private onBrowserOnline = (): void => {
-    this.isBrowserOnline = true;
-    this.emitHud();
-  };
-
-  private onBrowserOffline = (): void => {
-    this.isBrowserOnline = false;
-    if (this.mode === 'online' && this.phase === 'playing') {
-      this.pushToast('Connection Lost · Switch to Offline', '#f59e0b');
-    }
-    this.emitHud();
-  };
-
   private bindEvents(): void {
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
@@ -1226,8 +996,6 @@ export class JetGameEngine {
     window.addEventListener('resize', this.onResize);
     window.addEventListener('pointerup', this.onPointerUp);
     window.addEventListener('pointermove', this.onPointerMove);
-    window.addEventListener('online', this.onBrowserOnline);
-    window.addEventListener('offline', this.onBrowserOffline);
     document.addEventListener('pointerlockchange', this.onPointerLockChange);
     this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown);
     this.renderer.domElement.addEventListener('contextmenu', this.onContextMenu);
@@ -1235,285 +1003,9 @@ export class JetGameEngine {
     this.renderer.domElement.addEventListener('webglcontextrestored', this.onContextRestored);
   }
 
-  // ---- Multiplayer Sync Handlers ----
-
-  private upsertRemotePilot(state: PilotNetState): void {
-    if (state.id === this.localPlayerId) {
-      this.hull = state.hull;
-      this.kills = state.kills;
-      this.deaths = state.deaths;
-      if (!state.alive && this.respawnTimer <= 0) {
-        this.respawnTimer = Math.max(0.1, state.respawnIn);
-        this.playerRig.bodyGroup.visible = false;
-      }
-      return;
-    }
-
-    let existing = this.remotePilots.get(state.id);
-    if (!existing) {
-      const skin = JET_SKINS.find((s) => s.id === state.skinId) ?? JET_SKINS[0];
-      const rig = buildFighterJet(this.textures, skin, false, true);
-      rig.group.position.set(state.x, state.y, state.z);
-      rig.group.rotation.set(state.pitch, state.yaw, state.roll, 'YXZ');
-      rig.bodyGroup.visible = state.alive;
-      this.worldGroup.add(rig.group);
-      existing = {
-        id: state.id,
-        callsign: state.callsign,
-        skinId: state.skinId,
-        rig,
-        pos: new THREE.Vector3(state.x, state.y, state.z),
-        targetPos: new THREE.Vector3(state.x, state.y, state.z),
-        yaw: state.yaw,
-        pitch: state.pitch,
-        roll: state.roll,
-        targetYaw: state.yaw,
-        targetPitch: state.pitch,
-        targetRoll: state.roll,
-        speed: state.speed,
-        boosting: state.boosting,
-        hull: state.hull,
-        maxHull: state.maxHull,
-        kills: state.kills,
-        deaths: state.deaths,
-        alive: state.alive,
-        respawnIn: state.respawnIn,
-        contrailAccum: 0,
-      };
-      this.remotePilots.set(state.id, existing);
-      return;
-    }
-
-    if (existing.skinId !== state.skinId) {
-      existing.skinId = state.skinId;
-      const skin = JET_SKINS.find((s) => s.id === state.skinId) ?? JET_SKINS[0];
-      updateRemoteJetSkin(existing.rig, skin);
-    }
-    existing.callsign = state.callsign;
-    existing.targetPos.set(state.x, state.y, state.z);
-    existing.targetYaw = state.yaw;
-    existing.targetPitch = state.pitch;
-    existing.targetRoll = state.roll;
-    existing.speed = state.speed;
-    existing.boosting = state.boosting;
-    existing.hull = state.hull;
-    existing.maxHull = state.maxHull;
-    existing.kills = state.kills;
-    existing.deaths = state.deaths;
-    existing.alive = state.alive;
-    existing.respawnIn = state.respawnIn;
-    existing.rig.bodyGroup.visible = state.alive;
-  }
-
-  private removeRemotePilot(id: string): void {
-    const rp = this.remotePilots.get(id);
-    if (!rp) return;
-    this.worldGroup.remove(rp.rig.group);
-    rp.rig.group.traverse((c) => {
-      if ((c as THREE.Mesh).isMesh) {
-        const m = c as THREE.Mesh;
-        m.geometry.dispose();
-        const mat = m.material;
-        if (Array.isArray(mat)) mat.forEach((x) => x.dispose());
-        else mat.dispose();
-      }
-    });
-    this.remotePilots.delete(id);
-    if (this.lockTargetId === id) {
-      this.lockTargetId = null;
-      this.lockTargetKind = null;
-      this.lockProgress = 0;
-    }
-  }
-
-  private handleNetMessage(msg: ServerToClientMessage): void {
-    if (this.disposed || this.mode !== 'online') return;
-
-    switch (msg.type) {
-      case 'welcome': {
-        this.localPlayerId = msg.playerId;
-        this.jetPos.set(msg.spawn.x, msg.spawn.y, msg.spawn.z);
-        this.jetYaw = msg.spawn.yaw;
-        this.jetPitch = 0;
-        this.jetRoll = 0;
-        this.playerRig.group.position.copy(this.jetPos);
-        this.playerRig.group.rotation.set(0, this.jetYaw, 0, 'YXZ');
-        this.remotePilots.forEach((_v, id) => this.removeRemotePilot(id));
-        for (const p of msg.pilots) {
-          this.upsertRemotePilot(p);
-        }
-        this.pushToast(`Live · Room ${msg.roomCode} (${msg.pilots.length} Pilots)`, '#2dd4bf');
-        this.emitHud();
-        break;
-      }
-
-      case 'snapshot': {
-        const activeIds = new Set<string>();
-        for (const p of msg.pilots) {
-          activeIds.add(p.id);
-          this.upsertRemotePilot(p);
-        }
-        for (const id of Array.from(this.remotePilots.keys())) {
-          if (!activeIds.has(id)) this.removeRemotePilot(id);
-        }
-        break;
-      }
-
-      case 'pilotJoined': {
-        if (msg.pilot.id !== this.localPlayerId) {
-          this.upsertRemotePilot(msg.pilot);
-          this.pushToast(`${msg.pilot.callsign} Joined`, '#2dd4bf');
-        }
-        break;
-      }
-
-      case 'pilotLeft': {
-        this.removeRemotePilot(msg.playerId);
-        this.pushToast(`${msg.callsign} Left`, '#94a3b8');
-        break;
-      }
-
-      case 'pilotSkin': {
-        const rp = this.remotePilots.get(msg.playerId);
-        if (rp) {
-          rp.skinId = msg.skinId;
-          const skin = JET_SKINS.find((s) => s.id === msg.skinId) ?? JET_SKINS[0];
-          updateRemoteJetSkin(rp.rig, skin);
-        }
-        break;
-      }
-
-      case 'eventFire': {
-        if (msg.shooterId === this.localPlayerId) break;
-        const isMissile = msg.weapon === 'missile';
-        const mesh = new THREE.Mesh(
-          isMissile ? this.missileGeo : this.playerBulletGeo,
-          isMissile ? this.enemyMissileMat : this.enemyBulletMat
-        );
-        mesh.position.set(msg.x, msg.y, msg.z);
-        _v1.set(msg.x + msg.dx * 10, msg.y + msg.dy * 10, msg.z + msg.dz * 10);
-        mesh.lookAt(_v1);
-        this.fxGroup.add(mesh);
-        this.projectiles.push({
-          mesh,
-          pos: new THREE.Vector3(msg.x, msg.y, msg.z),
-          vel: new THREE.Vector3(msg.dx * msg.speed, msg.dy * msg.speed, msg.dz * msg.speed),
-          life: isMissile ? 6.2 : 1.6,
-          fromPlayer: false,
-          visualOnly: true,
-          ownerId: msg.shooterId,
-          isMissile,
-          targetId: msg.targetId,
-          targetKind: msg.targetId ? 'remote' : null,
-          smokeAccum: 0,
-        });
-        if (isMissile && msg.targetId === this.localPlayerId) {
-          this.pushToast('Incoming Missile · Press C Flares', '#ef4444');
-        }
-        break;
-      }
-
-      case 'eventFlare': {
-        if (msg.playerId === this.localPlayerId) break;
-        for (const p of this.projectiles) {
-          if (p.isMissile && p.targetId === msg.playerId) {
-            p.targetId = null;
-            p.vel.x += (Math.random() - 0.5) * 90;
-            p.vel.y += (Math.random() - 0.5) * 50;
-          }
-        }
-        for (let i = 0; i < 5; i++) {
-          this.flares.push({
-            pos: new THREE.Vector3(msg.x, msg.y, msg.z),
-            vel: new THREE.Vector3((Math.random() - 0.5) * 44, -14 - Math.random() * 18, (Math.random() - 0.5) * 44),
-            life: 1.5,
-            smokeAccum: 0,
-          });
-        }
-        break;
-      }
-
-      case 'eventHit': {
-        this.particles.burstExplosion(msg.x, msg.y, msg.z, msg.weapon === 'missile' ? 40 : 14, msg.weapon === 'missile' ? 1.0 : 0.42);
-        if (msg.victimId === this.localPlayerId) {
-          this.hull = msg.hull;
-          this.sound.playHit();
-          this.camShake = Math.max(this.camShake, msg.weapon === 'missile' ? 1.6 : 0.9);
-          this.flashColor.setHex(0xef4444);
-          this.flashAmount = Math.max(this.flashAmount, 0.35);
-        } else if (msg.attackerId === this.localPlayerId) {
-          this.sound.playHit();
-        }
-        break;
-      }
-
-      case 'eventKill': {
-        this.killFeed.unshift({
-          id: msg.id,
-          killer: msg.killerCallsign,
-          victim: msg.victimCallsign,
-          weapon: msg.weapon,
-          ts: performance.now(),
-        });
-        if (this.killFeed.length > 5) this.killFeed.pop();
-        this.sound.playExplosion(1.15);
-        this.particles.burstExplosion(msg.x, msg.y, msg.z, 68, 1.5);
-        if (msg.victimId === this.localPlayerId) {
-          this.deaths++;
-          this.respawnTimer = 3.2;
-          this.hull = 0;
-          this.playerRig.bodyGroup.visible = false;
-          this.sound.setEngineState(false, 0, false);
-          this.pushToast(`Downed by ${msg.killerCallsign}`, '#f87171');
-        } else if (msg.killerId === this.localPlayerId) {
-          this.score += 500;
-          this.updateBest();
-          this.camShake = Math.max(this.camShake, 0.4);
-          this.flashColor.setHex(0xfde68a);
-          this.flashAmount = Math.max(this.flashAmount, 0.16);
-          this.pushToast(`Splash ${msg.victimCallsign} · +500`, '#fbbf24');
-        }
-        this.emitHud();
-        break;
-      }
-
-      case 'eventRespawn': {
-        if (msg.playerId === this.localPlayerId) {
-          this.jetPos.set(msg.x, msg.y, msg.z);
-          this.jetYaw = msg.yaw;
-          this.jetPitch = 0;
-          this.jetRoll = 0;
-          this.hull = msg.hull;
-          this.missiles = this.maxMissiles;
-          this.flaresLeft = this.maxFlares;
-          this.boostEnergy = 1.0;
-          this.respawnTimer = 0;
-          this.playerRig.bodyGroup.visible = this.cameraMode === 'chase';
-          this.sound.setEngineState(this.phase === 'playing', this.throttle, false);
-          this.sound.playRingBoost();
-          this.pushToast('Respawned · Weapons Free', '#2dd4bf');
-          this.emitHud();
-        } else {
-          const rp = this.remotePilots.get(msg.playerId);
-          if (rp) {
-            rp.pos.set(msg.x, msg.y, msg.z);
-            rp.targetPos.set(msg.x, msg.y, msg.z);
-            rp.yaw = msg.yaw;
-            rp.targetYaw = msg.yaw;
-            rp.hull = msg.hull;
-            rp.alive = true;
-            rp.rig.bodyGroup.visible = true;
-          }
-        }
-        break;
-      }
-    }
-  }
-
   // ---- Combat & Simulation ----
 
   private fireCannonRound(): void {
-    if (this.respawnTimer > 0) return;
     this.gunSide *= -1;
     this.sound.playCannon();
     const muzzle = this.gunSide < 0 ? this.playerRig.muzzleLeft : this.playerRig.muzzleRight;
@@ -1524,32 +1016,17 @@ export class JetGameEngine {
     mesh.quaternion.copy(this.playerRig.group.quaternion);
     this.fxGroup.add(mesh);
 
-    const shotSpeed = this.jetSpeed + 460;
     this.projectiles.push({
       mesh,
       pos: _v1.clone(),
-      vel: _fwd.clone().multiplyScalar(shotSpeed),
+      vel: _fwd.clone().multiplyScalar(this.jetSpeed + 460),
       life: 1.65,
       fromPlayer: true,
-      visualOnly: this.mode === 'online',
       isMissile: false,
       targetId: null,
       targetKind: null,
       smokeAccum: 0,
     });
-
-    if (this.mode === 'online' && this.connectionStatus === 'connected') {
-      this.netClient.send({
-        type: 'fireCannon',
-        x: _v1.x,
-        y: _v1.y,
-        z: _v1.z,
-        dx: _fwd.x,
-        dy: _fwd.y,
-        dz: _fwd.z,
-        speed: shotSpeed,
-      });
-    }
 
     // Tiny muzzle flash GPU particle
     this.particles.emit(
@@ -1607,14 +1084,6 @@ export class JetGameEngine {
       if (r.cooldown > 0) r.cooldown -= dt;
     }
 
-    // Prune stale kill feed items
-    if (this.killFeed.length > 0) {
-      const nowPerf = performance.now();
-      while (this.killFeed.length > 0 && nowPerf - this.killFeed[this.killFeed.length - 1].ts > 9000) {
-        this.killFeed.pop();
-      }
-    }
-
     if (this.phase === 'title') {
       // Epic live orbiting showcase flying over ridged peaks & volumetric clouds!
       const t = this.animTime * 0.22;
@@ -1642,36 +1111,11 @@ export class JetGameEngine {
       return;
     }
 
-    // Keep live online remote aircraft smoothly animated even while paused
-    if (this.mode === 'online') {
-      this.updateRemotePilots(dt);
-    }
-
     if (this.phase !== 'playing') {
       this.updateJetPlumes(this.playerRig, 0.2);
       if (this.gradePass) {
         this.gradePass.uniforms.uFlashColor.value.copy(this.flashColor);
         this.gradePass.uniforms.uFlashAmount.value = this.flashAmount;
-      }
-      return;
-    }
-
-    // Online downed respawn orbit camera
-    if (this.mode === 'online' && this.respawnTimer > 0) {
-      this.respawnTimer = Math.max(0, this.respawnTimer - dt);
-      const t = this.animTime * 0.85;
-      this.camera.position.set(
-        this.jetPos.x + Math.cos(t) * 65,
-        this.jetPos.y + 34,
-        this.jetPos.z + Math.sin(t) * 65
-      );
-      this.camera.lookAt(this.jetPos);
-      this.updateProjectiles(dt);
-      this.updateFlares(dt);
-      this.hudEmitAccum += dt;
-      if (this.hudEmitAccum >= 0.05) {
-        this.hudEmitAccum = 0;
-        this.emitHud();
       }
       return;
     }
@@ -1739,12 +1183,7 @@ export class JetGameEngine {
     if (this.jetPos.y < groundY + 9) {
       this.jetPos.y = groundY + 12;
       this.jetPitch = Math.max(this.jetPitch, 0.35);
-      if (this.mode === 'offline') {
-        this.damagePlayer(1, 'Terrain Scrape!');
-      } else {
-        this.camShake = Math.max(this.camShake, 0.85);
-        this.pushToast('Pull Up — Terrain Warning', '#f59e0b');
-      }
+      this.damagePlayer(1, 'Terrain Scrape!');
     }
     this.jetPos.y = Math.min(395, this.jetPos.y);
 
@@ -1792,17 +1231,13 @@ export class JetGameEngine {
     }
 
     // Sky Ring Mach Boost Pass
-    for (let ri = 0; ri < this.rings.length; ri++) {
-      const r = this.rings[ri];
+    for (const r of this.rings) {
       if (r.cooldown <= 0 && this.jetPos.distanceTo(r.pos) < 28) {
         r.cooldown = 14;
         this.ringsPassed++;
         this.score += 350;
         this.boostEnergy = 1.0;
         this.hull = Math.min(this.maxHull, this.hull + 1);
-        if (this.mode === 'online' && this.connectionStatus === 'connected') {
-          this.netClient.send({ type: 'ringHeal', ringIndex: ri });
-        }
         this.sound.playRingBoost();
         this.flashColor.setHex(0x38bdf8);
         this.flashAmount = Math.max(this.flashAmount, 0.22);
@@ -1811,30 +1246,9 @@ export class JetGameEngine {
       }
     }
 
-    // Broadcast flight telemetry to server at 20 Hz when online
-    if (this.mode === 'online' && this.connectionStatus === 'connected') {
-      this.netMoveAccum += dt;
-      if (this.netMoveAccum >= 0.05) {
-        this.netMoveAccum = 0;
-        this.netClient.send({
-          type: 'move',
-          x: this.jetPos.x,
-          y: this.jetPos.y,
-          z: this.jetPos.z,
-          yaw: this.jetYaw,
-          pitch: this.jetPitch,
-          roll: this.jetRoll,
-          speed: this.jetSpeed,
-          boosting: this.boosting,
-        });
-      }
-    }
-
     this.updateLockOn(dt);
-    if (this.mode === 'offline') {
-      this.updateEnemies(dt);
-      this.updateTowers(dt);
-    }
+    this.updateEnemies(dt);
+    this.updateTowers(dt);
     this.updateProjectiles(dt);
     this.updateFlares(dt);
     this.updateSpeedLines(dt);
@@ -1860,8 +1274,8 @@ export class JetGameEngine {
       this.gradePass.uniforms.uFlashAmount.value = this.flashAmount;
     }
 
-    // Check Wave Clear (Offline Solo)
-    if (this.mode === 'offline' && this.enemies.length === 0) {
+    // Check Wave Clear
+    if (this.enemies.length === 0) {
       this.waveClearDelay += dt;
       if (this.waveClearDelay >= 1.8) {
         this.waveClearDelay = 0;
@@ -1883,37 +1297,6 @@ export class JetGameEngine {
     }
   }
 
-  private updateRemotePilots(dt: number): void {
-    const smooth = 1 - Math.exp(-11.5 * dt);
-    const lerpAngle = (cur: number, target: number, t: number) => {
-      let d = target - cur;
-      while (d > Math.PI) d -= Math.PI * 2;
-      while (d < -Math.PI) d += Math.PI * 2;
-      return cur + d * t;
-    };
-
-    for (const rp of this.remotePilots.values()) {
-      if (!rp.alive) continue;
-      // Slight dead-reckoning drift + smooth interpolation between 20 Hz ticks
-      rp.pos.lerp(rp.targetPos, smooth);
-      rp.yaw = lerpAngle(rp.yaw, rp.targetYaw, smooth);
-      rp.pitch = lerpAngle(rp.pitch, rp.targetPitch, smooth);
-      rp.roll = lerpAngle(rp.roll, rp.targetRoll, smooth);
-      rp.rig.group.position.copy(rp.pos);
-      rp.rig.group.rotation.set(rp.pitch, rp.yaw, rp.roll, 'YXZ');
-      this.updateJetPlumes(rp.rig, rp.boosting ? 1.45 : 0.72);
-
-      rp.contrailAccum += dt;
-      if (rp.contrailAccum >= 0.05 && (rp.boosting || Math.abs(rp.roll) > 0.4)) {
-        rp.contrailAccum = 0;
-        rp.rig.leftWingTip.getWorldPosition(_v1);
-        rp.rig.rightWingTip.getWorldPosition(_v2);
-        this.particles.emit(_v1.x, _v1.y, _v1.z, 0, 0, 0, 0.75, 1.2, 3.8, 0.9, 0.95, 1.0, 0.6, 0.8, 1.0);
-        this.particles.emit(_v2.x, _v2.y, _v2.z, 0, 0, 0, 0.75, 1.2, 3.8, 0.9, 0.95, 1.0, 0.6, 0.8, 1.0);
-      }
-    }
-  }
-
   private updateJetPlumes(rig: FighterJetRig, intensity: number): void {
     rig.leftPlumeMat.uniforms.uTime.value = this.animTime;
     rig.leftPlumeMat.uniforms.uIntensity.value = intensity;
@@ -1927,42 +1310,28 @@ export class JetGameEngine {
 
   private updateLockOn(dt: number): void {
     _fwd.set(0, 0, -1).applyQuaternion(this.playerRig.group.quaternion);
-    let bestId: number | string | null = null;
-    let bestKind: 'jet' | 'tower' | 'remote' | null = null;
+    let bestId: number | null = null;
+    let bestKind: 'jet' | 'tower' | null = null;
     let bestDot = 0.9; // tight forward cone
 
-    if (this.mode === 'online') {
-      for (const rp of this.remotePilots.values()) {
-        if (!rp.alive) continue;
-        const dist = _v1.copy(rp.pos).sub(this.jetPos).length();
-        if (dist > 1050) continue;
-        const dot = _v1.normalize().dot(_fwd);
-        if (dot > bestDot) {
-          bestDot = dot;
-          bestId = rp.id;
-          bestKind = 'remote';
-        }
+    for (const e of this.enemies) {
+      const dist = _v1.copy(e.pos).sub(this.jetPos).length();
+      if (dist > 950) continue;
+      const dot = _v1.normalize().dot(_fwd);
+      if (dot > bestDot) {
+        bestDot = dot;
+        bestId = e.id;
+        bestKind = 'jet';
       }
-    } else {
-      for (const e of this.enemies) {
-        const dist = _v1.copy(e.pos).sub(this.jetPos).length();
-        if (dist > 950) continue;
-        const dot = _v1.normalize().dot(_fwd);
-        if (dot > bestDot) {
-          bestDot = dot;
-          bestId = e.id;
-          bestKind = 'jet';
-        }
-      }
-      for (const t of this.towers) {
-        const dist = _v1.copy(t.pos).sub(this.jetPos).length();
-        if (dist > 850) continue;
-        const dot = _v1.normalize().dot(_fwd);
-        if (dot > bestDot) {
-          bestDot = dot;
-          bestId = t.id;
-          bestKind = 'tower';
-        }
+    }
+    for (const t of this.towers) {
+      const dist = _v1.copy(t.pos).sub(this.jetPos).length();
+      if (dist > 850) continue;
+      const dot = _v1.normalize().dot(_fwd);
+      if (dot > bestDot) {
+        bestDot = dot;
+        bestId = t.id;
+        bestKind = 'tower';
       }
     }
 
@@ -2121,10 +1490,7 @@ export class JetGameEngine {
 
         let targetPos: THREE.Vector3 | null = null;
         if (p.fromPlayer && p.targetId !== null) {
-          if (p.targetKind === 'remote' && typeof p.targetId === 'string') {
-            const rp = this.remotePilots.get(p.targetId);
-            targetPos = rp && rp.alive ? rp.pos : null;
-          } else if (p.targetKind === 'jet') {
+          if (p.targetKind === 'jet') {
             targetPos = this.enemies.find((e) => e.id === p.targetId)?.pos ?? null;
           } else if (p.targetKind === 'tower') {
             targetPos = this.towers.find((t) => t.id === p.targetId)?.pos ?? null;
@@ -2132,20 +1498,12 @@ export class JetGameEngine {
         } else if (!p.fromPlayer && p.targetId === -1) {
           targetPos = this.jetPos;
           this.incomingMissile = true;
-        } else if (!p.fromPlayer && typeof p.targetId === 'string') {
-          if (p.targetId === this.localPlayerId) {
-            targetPos = this.jetPos;
-            this.incomingMissile = true;
-          } else {
-            const rp = this.remotePilots.get(p.targetId);
-            targetPos = rp && rp.alive ? rp.pos : null;
-          }
         }
 
         if (targetPos) {
           const spd = p.vel.length();
           _v1.copy(targetPos).sub(p.pos).normalize();
-          p.vel.normalize().lerp(_v1, Math.min(1, dt * (p.fromPlayer ? 5.2 : 2.9))).normalize().multiplyScalar(spd);
+          p.vel.normalize().lerp(_v1, Math.min(1, dt * (p.fromPlayer ? 5.2 : 2.3))).normalize().multiplyScalar(spd);
           _v2.copy(p.pos).add(p.vel);
           p.mesh.lookAt(_v2);
         }
@@ -2156,7 +1514,7 @@ export class JetGameEngine {
 
       let remove = p.life <= 0 || p.pos.y < sampleTerrainHeight(p.pos.x, p.pos.z, this.activeMap);
 
-      if (!remove && !p.visualOnly && p.fromPlayer) {
+      if (!remove && p.fromPlayer) {
         const hitRad = p.isMissile ? 22 : 14;
         // Check enemy jets
         for (let ei = this.enemies.length - 1; ei >= 0; ei--) {
@@ -2204,7 +1562,7 @@ export class JetGameEngine {
             }
           }
         }
-      } else if (!remove && !p.visualOnly && !p.fromPlayer) {
+      } else if (!remove && !p.fromPlayer) {
         if (p.pos.distanceTo(this.jetPos) < (p.isMissile ? 13 : 9)) {
           remove = true;
           this.particles.burstExplosion(p.pos.x, p.pos.y, p.pos.z, 26, 0.7);
@@ -2325,13 +1683,7 @@ export class JetGameEngine {
     const cosY = Math.cos(this.jetYaw);
     const sinY = Math.sin(this.jetYaw);
 
-    const pushTarget = (
-      id: number | string,
-      kind: 'jet' | 'tower' | 'ring' | 'remote',
-      pos: THREE.Vector3,
-      hpRatio: number,
-      callsign?: string
-    ) => {
+    const pushTarget = (id: number, kind: 'jet' | 'tower' | 'ring', pos: THREE.Vector3, hpRatio: number) => {
       const dist = pos.distanceTo(this.jetPos);
       // Radar coords (rotated into jet heading frame: up = -Z forward)
       const dx = pos.x - this.jetPos.x;
@@ -2357,23 +1709,16 @@ export class JetGameEngine {
         locked: this.lockTargetId === id && this.lockProgress >= 1.0,
         locking: this.lockTargetId === id && this.lockProgress > 0 && this.lockProgress < 1.0,
         hpRatio,
-        callsign,
       });
     };
 
-    if (this.mode === 'online') {
-      for (const rp of this.remotePilots.values()) {
-        if (rp.alive) pushTarget(rp.id, 'remote', rp.pos, rp.hull / rp.maxHull, rp.callsign);
-      }
-    } else {
-      for (const e of this.enemies) pushTarget(e.id, 'jet', e.pos, e.hp / e.maxHp);
-      for (const t of this.towers) pushTarget(t.id, 'tower', t.pos, t.hp / t.maxHp);
-    }
+    for (const e of this.enemies) pushTarget(e.id, 'jet', e.pos, e.hp / e.maxHp);
+    for (const t of this.towers) pushTarget(t.id, 'tower', t.pos, t.hp / t.maxHp);
     for (const r of this.rings) {
       if (r.cooldown <= 0) pushTarget(r.id, 'ring', r.pos, 1);
     }
     for (const p of this.projectiles) {
-      if (!p.fromPlayer && p.isMissile && (p.targetId === -1 || p.targetId === this.localPlayerId)) {
+      if (!p.fromPlayer && p.isMissile) {
         const dx = p.pos.x - this.jetPos.x;
         const dz = p.pos.z - this.jetPos.z;
         const rx = (dx * cosY - dz * sinY) / radarRange;
@@ -2382,59 +1727,20 @@ export class JetGameEngine {
       }
     }
 
-    const leaderboard: LeaderboardEntry[] = [];
-    if (this.mode === 'online') {
-      leaderboard.push({
-        id: this.localPlayerId ?? 'self',
-        callsign: this.callsign || 'YOU',
-        skinId: this.skinId,
-        kills: this.kills,
-        deaths: this.deaths,
-        alive: this.respawnTimer <= 0,
-        isSelf: true,
-      });
-      for (const rp of this.remotePilots.values()) {
-        leaderboard.push({
-          id: rp.id,
-          callsign: rp.callsign,
-          skinId: rp.skinId,
-          kills: rp.kills,
-          deaths: rp.deaths,
-          alive: rp.alive,
-          isSelf: false,
-        });
-      }
-      leaderboard.sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
-    }
-
     const heading = ((-this.jetYaw * 180) / Math.PI) % 360;
     const speedKts = Math.round(this.jetSpeed * 2.85);
     const mach = Number((speedKts / 661).toFixed(2));
 
     this.onHudUpdate({
       phase: this.phase,
-      mode: this.mode,
-      connectionStatus: this.connectionStatus,
-      connectionError: this.connectionError,
-      isBrowserOnline: this.isBrowserOnline,
-      callsign: this.callsign,
-      roomCode: this.roomCode,
-      localPlayerId: this.localPlayerId,
-      onlinePilotCount: this.mode === 'online' ? 1 + this.remotePilots.size : 0,
-      respawnTimer: Number(this.respawnTimer.toFixed(1)),
-      deaths: this.deaths,
-      leaderboard,
-      killFeed: [...this.killFeed],
       mapId: this.mapId,
       mapName: this.activeMap.name,
       skinId: this.skinId,
       cameraMode: this.cameraMode,
-      fpsTarget: this.fpsTarget,
-      isMobileDevice: this.isMobileDevice,
       score: this.score,
       bestScore: this.bestScore,
       wave: this.wave,
-      enemiesRemaining: this.mode === 'online' ? this.remotePilots.size : this.enemies.length,
+      enemiesRemaining: this.enemies.length,
       kills: this.kills,
       ringsPassed: this.ringsPassed,
       hull: this.hull,
@@ -2503,33 +1809,6 @@ export class JetGameEngine {
   private tick = (): void => {
     if (this.disposed) return;
     const now = performance.now();
-
-    if (!this.isSoftwareGl) {
-      const targetIntervalMs = 1000 / this.fpsTarget - 1.4;
-      const since = now - this.lastRenderTime;
-      if (since < targetIntervalMs) {
-        this.scheduleNextFrame();
-        return;
-      }
-      this.lastRenderTime = now;
-
-      if (this.phase === 'playing' && !this.contextLost && since < 120) {
-        this.emaFrameMs = this.emaFrameMs * 0.9 + since * 0.1;
-        this.scaleCheckAccum += since;
-        if (this.scaleCheckAccum >= 950) {
-          this.scaleCheckAccum = 0;
-          const budget = 1000 / this.fpsTarget;
-          if (this.emaFrameMs > budget * 1.25 && this.dynamicScale > 0.72) {
-            this.dynamicScale = Math.max(0.72, Number((this.dynamicScale - 0.08).toFixed(2)));
-            this.applyPerformanceProfile(false);
-          } else if (this.emaFrameMs < budget * 0.92 && this.dynamicScale < 1.0) {
-            this.dynamicScale = Math.min(1.0, Number((this.dynamicScale + 0.05).toFixed(2)));
-            this.applyPerformanceProfile(false);
-          }
-        }
-      }
-    }
-
     const dt = Math.min(Math.max((now - this.lastFrameTime) / 1000, 0.001), 0.05);
     this.lastFrameTime = now;
 
@@ -2551,15 +1830,12 @@ export class JetGameEngine {
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('pointerup', this.onPointerUp);
     window.removeEventListener('pointermove', this.onPointerMove);
-    window.removeEventListener('online', this.onBrowserOnline);
-    window.removeEventListener('offline', this.onBrowserOffline);
     document.removeEventListener('pointerlockchange', this.onPointerLockChange);
     this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown);
     this.renderer.domElement.removeEventListener('contextmenu', this.onContextMenu);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLost);
     this.renderer.domElement.removeEventListener('webglcontextrestored', this.onContextRestored);
 
-    this.netClient.dispose();
     this.sound.dispose();
     this.clearEntities();
     if (this.terrainRig) this.terrainRig.dispose();

@@ -24,25 +24,20 @@ export interface FighterJetRig {
 /**
  * High-poly sculpted composite 5th-gen fighter jet facing -Z (standard Three.js forward!)
  */
-export function buildFighterJet(
-  textures: JetPbrTextures,
-  skin: JetSkinConfig,
-  isEnemy = false,
-  isRemotePlayer = false
-): FighterJetRig {
+export function buildFighterJet(textures: JetPbrTextures, skin: JetSkinConfig, isEnemy = false): FighterJetRig {
   const group = new THREE.Group();
   const bodyGroup = new THREE.Group();
   group.add(bodyGroup);
 
   const hullMat = new THREE.MeshStandardMaterial({
-    color: isEnemy ? 0x2d3138 : isRemotePlayer ? new THREE.Color(skin.hullHex) : 0xffffff,
-    map: isEnemy || isRemotePlayer ? null : textures.hullAlbedo,
+    color: isEnemy ? 0x2d3138 : 0xffffff,
+    map: isEnemy ? null : textures.hullAlbedo,
     normalMap: textures.hullNormal,
     normalScale: new THREE.Vector2(0.85, 0.85),
     roughnessMap: textures.hullRoughness,
     metalnessMap: textures.hullMetalness,
-    roughness: isEnemy ? 0.44 : isRemotePlayer ? 0.62 : 1.0,
-    metalness: isEnemy ? 0.55 : isRemotePlayer ? 0.72 : 0.92,
+    roughness: isEnemy ? 0.44 : 1.0,
+    metalness: isEnemy ? 0.55 : 0.92,
   });
 
   const wingMat = new THREE.MeshStandardMaterial({
@@ -259,7 +254,7 @@ export function buildFighterJet(
   }
 
   // 7. Procedural DECALS (Squadron Roundels, Tail Numbers, Rescue Arrows, Scorch Marks!)
-  if (!isEnemy && !isRemotePlayer) {
+  if (!isEnemy) {
     const roundelMat = new THREE.MeshBasicMaterial({
       map: textures.roundelDecal,
       transparent: true,
@@ -355,17 +350,6 @@ export function buildFighterJet(
     muzzleRight,
     leftNozzleGlow,
   };
-}
-
-export function updateRemoteJetSkin(rig: FighterJetRig, skin: JetSkinConfig): void {
-  rig.hullMat.color.set(skin.hullHex);
-  rig.wingMat.color.set(skin.wingHex);
-  rig.canopyMat.color.setHex(skin.canopyTint);
-  rig.leftPlumeMat.uniforms.uInnerColor.value.setHex(skin.plasmaInner);
-  rig.leftPlumeMat.uniforms.uOuterColor.value.setHex(skin.plasmaOuter);
-  rig.rightPlumeMat.uniforms.uInnerColor.value.setHex(skin.plasmaInner);
-  rig.rightPlumeMat.uniforms.uOuterColor.value.setHex(skin.plasmaOuter);
-  rig.leftNozzleGlow.color.setHex(skin.plasmaOuter);
 }
 
 export function buildFlakTower(textures: JetPbrTextures): THREE.Group {
