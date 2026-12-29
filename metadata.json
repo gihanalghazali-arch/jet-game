@@ -1,0 +1,6 @@
+{
+  "name": "Sunstone Labyrinth",
+  "description": "Escape sunlit ancient 3D mazes while dodging mechanical traps and collecting enchanted gems with particle and power-up effects.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
